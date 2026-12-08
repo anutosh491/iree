@@ -188,8 +188,7 @@ function createInlineImports(context) {
       const delayMs = Math.max(0, Number(delayNs) / 1_000_000);
       const timerId = setTimeout(() => {
         timers.delete(token);
-        completionQueue.push({token, statusCode: 0});
-        scheduleDrain();
+        context.complete(token, 0);
       }, delayMs);
       timers.set(token, timerId);
     },

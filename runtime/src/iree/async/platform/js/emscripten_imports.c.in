@@ -11,21 +11,30 @@
 EM_JS(void, iree_async_emscripten_register_poll,
       (uintptr_t proactor, uintptr_t callback, int pointer_bits), {
   const host = Module['ireeAsyncHost'];
-  host.pollCallbacks ||= new Map();
   const pointer = pointer_bits === 64 ? BigInt(proactor) : Number(proactor);
-  host.pollCallbacks.set(proactor, () => Module['wasmTable'].get(pointer_bits === 64 ? BigInt(callback) : Number(callback))(pointer));
+  host.proactors.set(proactor, {
+    completions: [],
+    tokens: new Map(),
+    poll: () => Module['wasmTable'].get(pointer_bits === 64 ? BigInt(callback) : Number(callback))(pointer),
+  });
   host.context.exports ||= {};
   host.context.exports.proactor_drain = () => {
-    for (const poll of host.pollCallbacks.values()) poll();
+    for (const state of host.proactors.values()) state.poll();
   };
 });
 
 EM_JS(void, iree_async_emscripten_unregister_poll, (uintptr_t proactor), {
-  Module['ireeAsyncHost'].pollCallbacks?.delete(proactor);
+  const host = Module['ireeAsyncHost'];
+  const state = host.proactors.get(proactor);
+  for (const wireToken of state.tokens.values()) {
+    host.imports.timer_cancel(wireToken);
+    host.tokens.delete(wireToken);
+  }
+  host.proactors.delete(proactor);
 });
 
 EM_JS(void, iree_async_emscripten_initialize, (void), {
-  if (Module['ireeAsyncHost']?.imports) return;
+  if (Module['ireeAsyncHost']?.proactors) return;
 
   @IREE_WASM_IMPORTS@
 
@@ -35,11 +44,81 @@ EM_JS(void, iree_async_emscripten_initialize, (void), {
     inline: true,
     clockNowNs: () => BigInt(Math.round(performance.now() * 1e6)),
   };
-  Module['ireeAsyncHost'] = {
+  const host = Module['ireeAsyncHost'] = {
     context,
     imports: Module['ireeAsyncHost']?.imports || createWasmImports(context).iree_proactor,
-
+    proactors: new Map(),
+    tokens: new Map(),
+    nextToken: 0,
   };
+  // Tokens are local to each C proactor, but all companions share this host.
+  // Give each pending operation a unique wire token and route its completion
+  // back to the owning proactor's queue, restoring the original local token.
+  host.acquireToken = (proactor, token) => {
+    while (host.tokens.has(host.nextToken)) {
+      host.nextToken = (host.nextToken + 1) >>> 0;
+    }
+    const wireToken = host.nextToken;
+    host.nextToken = (host.nextToken + 1) >>> 0;
+    token >>>= 0;
+    host.tokens.set(wireToken, {proactor, token});
+    host.proactors.get(proactor).tokens.set(token, wireToken);
+    return wireToken;
+  };
+  host.releaseToken = wireToken => {
+    const entry = host.tokens.get(wireToken);
+    if (entry) {
+      host.tokens.delete(wireToken);
+      host.proactors.get(entry.proactor).tokens.delete(entry.token);
+    }
+    return entry;
+  };
+  context.complete = (wireToken, statusCode) => {
+    const entry = host.releaseToken(wireToken >>> 0);
+    if (!entry) return;  // Cancelled or destroyed before delivery.
+    host.proactors.get(entry.proactor).completions.push({
+      token: entry.token, statusCode,
+    });
+    host.imports.schedule_drain();
+  };
+});
+
+EM_JS(uint32_t, iree_async_emscripten_register_token,
+      (uintptr_t proactor, uint32_t token), {
+  return Module['ireeAsyncHost'].acquireToken(proactor, token);
+});
+
+EM_JS(uint32_t, iree_async_emscripten_drain,
+      (uintptr_t proactor, iree_async_js_completion_entry_t* buffer,
+       uint32_t capacity), {
+  const host = Module['ireeAsyncHost'];
+  const queue = host.proactors.get(proactor).completions;
+  const count = Math.min(queue.length, capacity);
+  const offset = typeof buffer === 'bigint' ? Number(buffer) : buffer >>> 0;
+  const view = new Int32Array(host.context.memory.buffer, offset, count * 2);
+  for (let i = 0; i < count; ++i) {
+    view[i * 2] = queue[i].token;
+    view[i * 2 + 1] = queue[i].statusCode;
+  }
+  queue.splice(0, count);
+  if (queue.length) host.imports.schedule_drain();
+  return count;
+});
+
+EM_JS(void, iree_async_emscripten_start_timer,
+      (uintptr_t proactor, uint32_t token, int64_t deadline_ns), {
+  const host = Module['ireeAsyncHost'];
+  host.imports.timer_start(host.acquireToken(proactor, token), deadline_ns);
+});
+
+EM_JS(uint32_t, iree_async_emscripten_cancel_timer,
+      (uintptr_t proactor, uint32_t token), {
+  const host = Module['ireeAsyncHost'];
+  const wireToken = host.proactors.get(proactor).tokens.get(token >>> 0);
+  if (wireToken === undefined) return 0;  // Already queued for delivery.
+  const cancelled = host.imports.timer_cancel(wireToken);
+  if (cancelled) host.releaseToken(wireToken);
+  return cancelled;
 });
 
 EM_JS(uint32_t, iree_async_emscripten_ring_drain,

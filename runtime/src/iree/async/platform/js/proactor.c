@@ -24,6 +24,15 @@ static const iree_async_proactor_vtable_t iree_async_proactor_js_vtable;
 extern void iree_async_emscripten_register_poll(uintptr_t proactor,
                                               uintptr_t callback, int pointer_bits);
 extern void iree_async_emscripten_unregister_poll(uintptr_t proactor);
+extern uint32_t iree_async_emscripten_register_token(uintptr_t proactor,
+                                                   uint32_t token);
+extern uint32_t iree_async_emscripten_drain(
+    uintptr_t proactor, iree_async_js_completion_entry_t* buffer,
+    uint32_t capacity);
+extern void iree_async_emscripten_start_timer(uintptr_t proactor, uint32_t token,
+                                             int64_t deadline_ns);
+extern uint32_t iree_async_emscripten_cancel_timer(uintptr_t proactor,
+                                                 uint32_t token);
 static void iree_async_emscripten_poll(iree_async_proactor_t* proactor) {
   iree_status_ignore(
       iree_async_proactor_poll(proactor, iree_immediate_timeout(), NULL));
@@ -316,7 +325,12 @@ static iree_status_t iree_async_proactor_js_submit_one(
       }
 
       timer->platform.js.token = token;
+#if defined(IREE_COMPILER_EMSCRIPTEN)
+      iree_async_emscripten_start_timer((uintptr_t)proactor, token,
+                                       timer->deadline_ns);
+#else
       iree_async_js_import_timer_start(token, timer->deadline_ns);
+#endif
       return iree_ok_status();
     }
 
@@ -412,6 +426,12 @@ iree_status_t iree_async_proactor_js_submit_external(
   if (!iree_status_is_ok(status)) {
     iree_async_operation_release_resources(operation);
   }
+#if defined(IREE_COMPILER_EMSCRIPTEN)
+  if (iree_status_is_ok(status)) {
+    *out_token = iree_async_emscripten_register_token((uintptr_t)proactor,
+                                                    *out_token);
+  }
+#endif
   return status;
 }
 
@@ -422,8 +442,14 @@ iree_status_t iree_async_proactor_js_submit_external(
 // Drains completions from the JS ring and dispatches callbacks.
 static iree_host_size_t iree_async_proactor_js_drain_ring(
     iree_async_proactor_js_t* proactor) {
+#if defined(IREE_COMPILER_EMSCRIPTEN)
+  uint32_t count = iree_async_emscripten_drain(
+      (uintptr_t)proactor, proactor->completion_buffer,
+      proactor->completion_buffer_capacity);
+#else
   uint32_t count = iree_async_js_import_ring_drain(
       proactor->completion_buffer, proactor->completion_buffer_capacity);
+#endif
 
   for (uint32_t i = 0; i < count; ++i) {
     iree_async_js_completion_entry_t* entry = &proactor->completion_buffer[i];
@@ -547,7 +573,12 @@ static iree_status_t iree_async_proactor_js_cancel(
       iree_async_timer_operation_t* timer =
           (iree_async_timer_operation_t*)operation;
       uint32_t cancelled =
+#if defined(IREE_COMPILER_EMSCRIPTEN)
+          iree_async_emscripten_cancel_timer((uintptr_t)proactor,
+                                            timer->platform.js.token);
+#else
           iree_async_js_import_timer_cancel(timer->platform.js.token);
+#endif
       if (cancelled) {
         // Timer was cancelled before firing. Release the token and complete
         // with CANCELLED status immediately.
